@@ -99,6 +99,29 @@ archive. They can only surface fields already stored when each day was generated
 added later needs a real `run-daily`. Navigational indexes are always rebuilt from the
 full `daily_pages` table, so rendering a subset never breaks the year/month/root listings.
 
+### Grouped summaries and prompt caching
+
+Each rolling summary update covers the pending events for one repository, PR or
+issue, and UTC calendar day. The first update also establishes the initial
+summary from the snapshot and earlier discussion. A new object without events
+still gets an initial summary. Comparing a changed PR head and building the
+daily page remain separate calls.
+
+The pipeline orders events by time and then journal ID. It commits the summary,
+the last event ID and all processed flags in one transaction. If a group fails,
+that group and later days for the same object stay pending for a subsequent run.
+Other objects can finish and the daily page can still be published. If the API
+rejects a group for exceeding the context window, the pipeline splits it in
+chronological order and commits only after both parts succeed.
+
+For OpenAI GPT-5.6 and later, object requests share a fixed system message
+with review rules and examples (about 1,140 tokens using `o200k_base`). Its
+explicit [cache breakpoint](https://developers.openai.com/api/docs/guides/prompt-caching)
+precedes all repository data. Keep this prefix above 1,024 visible tokens when
+editing it. The daily view model uses explicit mode without a breakpoint, so it
+creates no cache writes. Older models keep the short system prompt and receive
+no explicit caching parameters.
+
 ### Metrics (Prometheus Pushgateway)
 
 `run-daily` can optionally push per-run metrics to a Prometheus
@@ -120,11 +143,32 @@ the final values of the current run**, not lifetime process counters:
 | --------------------------------------- | ------------------------------------------------ |
 | `daily_job_tasks_received`              | Unprocessed events picked up this run            |
 | `daily_job_tasks_processed`             | Events successfully folded into summaries        |
-| `daily_job_llm_requests`                | LLM calls made this run                          |
+| `daily_job_llm_requests`                | Model invocations, including application retries |
+| `daily_job_llm_input_tokens`            | All input tokens, including reads and writes     |
+| `daily_job_llm_output_tokens`           | Completion tokens, including reasoning tokens    |
+| `daily_job_llm_cache_read_tokens`       | Input tokens reused from cache                   |
+| `daily_job_llm_cache_write_tokens`      | Input tokens written to cache                    |
+| `daily_job_llm_uncached_tokens`         | Input tokens billed at the ordinary rate         |
+| `daily_job_llm_estimated_cost_usd`      | Estimated standard API cost in USD               |
+| `daily_job_llm_missing_usage`           | Responses with missing or invalid token counts   |
 | `daily_job_duration_seconds`            | Wall-clock duration of the run                   |
 | `daily_job_success`                     | `1` on success, `0` on failure                   |
 | `daily_job_last_run_timestamp_seconds`  | Unix timestamp of the run's completion           |
 | `daily_job_errors{stage,error_type}`    | Error counts by stage/type                       |
+
+Task counts measure individual events even when a group needs only one call.
+The cache-read fraction is `daily_job_llm_cache_read_tokens / daily_job_llm_input_tokens`
+when input is nonzero. Token counts include responses that needed a JSON retry.
+Request counts exclude retries internal to the SDK.
+
+Cost uses [standard text rates](https://developers.openai.com/api/docs/pricing)
+for `gpt-6.1-terra`, `gpt-6-luna`, `gpt-5.6-terra`, and `gpt-4o`. For the default
+`gpt-6.1-terra`, each million ordinary input tokens costs $1, cache reads $0.05,
+30-minute writes $1.25, and output $5. Above 272,000 input tokens in a single
+request, all input rates double and output costs $7.50 per million. Prices live in
+`src/llm_summary/metrics.py`. Unknown prices or missing usage produce `NaN`
+for the estimate. The estimate excludes custom discounts and requests that
+failed without returning a response.
 
 #### Configuring the Pushgateway on the host
 
@@ -194,8 +238,8 @@ retries the same window.
 3. `sync_objects` — fetch full state, upsert snapshots, detect PR head-SHA changes
    (emitting a synthetic `pr_head_updated` event with compare data).
 4. `fetch_activity` — normalize comments/reviews/timeline into the event journal.
-5. `bootstrap_object_summaries` — build an initial rolling summary for newly seen objects.
-6. `process_events` — fold each unprocessed event into its object's rolling summary.
+5. `bootstrap_object_summaries` — initialize new objects that have no pending events.
+6. `process_events` — fold each object's pending events into its rolling summary by UTC day.
 7. `build_daily_view_model` — ask the LLM for a structured JSON view model (never HTML).
 8. `render_static_site` — render the day page, per-object pages, and index pages.
 9. `finish_run` — mark success and advance the cursor.
@@ -237,6 +281,11 @@ cursor stays advanced; retry publication with `render-latest`.
 
 ## Configuration
 
+All summarization stages default to `gpt-6.1-terra` with the model's default
+reasoning effort. For existing deployments, update any `LLM_MODEL` override in
+`.env` and check `[llm] model` in `config.toml`. OpenAI GPT-5.6 and later
+use the default reasoning settings and omit `temperature` from requests.
+
 Priority is **environment variables > `config.toml` > built-in defaults**. See
 [`config/config.example.toml`](config/config.example.toml) and
 [`.env.example`](.env.example). Secrets should come from the environment; they are never
@@ -248,8 +297,8 @@ repo = "tianocore/edk2"      # token via GITHUB_TOKEN
 
 [llm]
 provider = "openai"
-model = "gpt-4o"             # api_key via LLM_API_KEY
-temperature = 0.2
+model = "gpt-6.1-terra"      # api_key via LLM_API_KEY
+# temperature = 0.2          # for older models
 
 [storage]
 db_path = "/data/llm-summary.sqlite"

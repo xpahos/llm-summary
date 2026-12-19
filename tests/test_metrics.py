@@ -119,14 +119,14 @@ def test_pipeline_collects_counts(config):
     assert not result.get("errors")
     assert collector.tasks_received >= 1
     assert collector.tasks_processed == collector.tasks_received
-    # At least: initial summary, one event update, the daily view model.
-    assert collector.llm_requests >= 3
+    # First summary includes both events, followed by the daily view model.
+    assert collector.llm_requests == 2
     assert all(count == 0 for count in collector.errors.values())
 
 
 def test_llm_failure_classified_under_llm_stage(config):
     class FailingSummarizer(FakeSummarizer):
-        def update_object_summary(self, prev, event, obj):
+        def update_object_summary(self, prev, events, obj):
             raise ValueError("bad model output")
 
     collector = MetricsCollector()
@@ -141,7 +141,7 @@ def test_llm_failure_classified_under_llm_stage(config):
         metrics=collector,
     )
     assert collector.errors[("llm", "invalid_response")] >= 1
-    # The per-event handler must not double-count the same exception.
+    # The group handler must not double-count the same exception.
     assert collector.errors[("processing", "invalid_task")] == 0
     assert collector.tasks_processed < collector.tasks_received
 
@@ -263,3 +263,55 @@ def test_push_gateway_override_is_used(monkeypatch, config, pushes):
     cmd_run_daily(config, args)
     (request,) = pushes
     assert request.full_url.startswith("http://pushgw.internal:9091/")
+
+
+def test_usage_breakdown_and_cost_in_push(pushes):
+    collector = MetricsCollector()
+    collector.record_usage("gpt-6.1-terra", {
+        "prompt_tokens": 4000, "completion_tokens": 200,
+        "prompt_tokens_details": {"cached_tokens": 2000, "cache_write_tokens": 1100},
+    })
+    collector.push(DEFAULT_PUSHGATEWAY)
+    lines = pushes[0].data.decode().splitlines()
+    for name, value in {
+        "input_tokens": 4000, "output_tokens": 200,
+        "cache_read_tokens": 2000, "cache_write_tokens": 1100,
+        "uncached_tokens": 900, "missing_usage": 0, "estimated_cost_usd": 0.003375,
+    }.items():
+        assert f"daily_job_llm_{name} {value}" in lines
+
+
+@pytest.mark.parametrize("model,ordinary,read,write,output", [
+    ("gpt-6.1-terra", 1, 0.05, 1.25, 5),
+    ("gpt-6.1-terra-2026-12-01", 1, 0.05, 1.25, 5),
+    ("gpt-6-luna", 0.10, 0.01, 0.125, 0.50),
+    ("gpt-5.6-terra", 2, 0.20, 2.50, 12),
+])
+def test_long_context_rate_applies_per_call(model, ordinary, read, write, output):
+    collector = MetricsCollector()
+    for size in (272_000, 272_001):
+        collector.record_usage(model, {
+            "prompt_tokens": size, "completion_tokens": 100,
+            "prompt_tokens_details": {"cached_tokens": 1000, "cache_write_tokens": 2000},
+        })
+    short = 269_000 * ordinary + 1000 * read + 2000 * write + 100 * output
+    long = 2 * (269_001 * ordinary + 1000 * read + 2000 * write) + 150 * output
+    assert collector.cost_usd == pytest.approx((short + long) / 1e6)
+
+
+@pytest.mark.parametrize("usage", [
+    None, {}, {"prompt_tokens": "unknown", "completion_tokens": 2},
+    {"prompt_tokens": 1, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 2}},
+])
+def test_bad_usage_does_not_break_job_or_report_zero_cost(usage):
+    collector = MetricsCollector()
+    collector.record_usage("gpt-5.6-terra", usage)
+    assert collector.missing_usage == 1
+    assert "daily_job_llm_estimated_cost_usd NaN" in collector.render()
+
+
+def test_unknown_model_still_reports_usage():
+    collector = MetricsCollector()
+    collector.record_usage("other", {"prompt_tokens": 123, "completion_tokens": 10})
+    assert collector.input_tokens == 123 and collector.output_tokens == 10
+    assert "daily_job_llm_estimated_cost_usd NaN" in collector.render()

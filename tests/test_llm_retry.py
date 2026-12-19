@@ -31,7 +31,7 @@ class _FlakyClient:
         self.failures = failures
         self.calls = 0
 
-    def invoke(self, messages):
+    def invoke(self, messages, **kwargs):
         self.calls += 1
         if self.calls <= self.failures:
             raise _auth_error()
@@ -99,7 +99,10 @@ def test_view_model_retries_malformed_json(config):
     vm = _summarizer(config, client).daily_view_model({"date": "2026-09-01"})
     assert vm.date == "2026-09-01"
     assert len(client.kwargs) == 2
-    assert all(k == {"response_format": {"type": "json_object"}} for k in client.kwargs)
+    assert all(k == {
+        "response_format": {"type": "json_object"},
+        "extra_body": {"prompt_cache_options": {"mode": "explicit"}},
+    } for k in client.kwargs)
 
 
 def test_view_model_gives_up_after_max_attempts(config):

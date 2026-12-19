@@ -9,9 +9,9 @@ repo = "tianocore/edk2"
 [llm]
 provider = "openai"
 # api_key = "sk-..."       # prefer LLM_API_KEY env var
-model = "gpt-4o"
+model = "gpt-6.1-terra"
 # base_url = "https://api.openai.com/v1"   # optional; for compatible endpoints
-temperature = 0.2
+# temperature = 0.2   # omitted for OpenAI GPT-5.6 and later
 
 [storage]
 db_path = "/data/llm-summary.sqlite"

@@ -12,9 +12,9 @@ class CapturingSummarizer(FakeSummarizer):
     def __init__(self):
         self.calls = []
 
-    def update_object_summary(self, prev, event, obj):
-        self.calls.append((event, obj))
-        return super().update_object_summary(prev, event, obj)
+    def update_object_summary(self, prev, events, obj):
+        self.calls.extend((event, obj) for event in events)
+        return super().update_object_summary(prev, events, obj)
 
 
 def _merged(number):

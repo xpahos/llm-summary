@@ -216,62 +216,69 @@ class Pipeline:
         return {"event_ids": event_ids}
 
     def bootstrap_object_summaries(self, state: DigestState) -> DigestState:
-        with transaction(self.conn):
-            for (kind, number) in sorted(self.newly_seen):
-                obj = self.object_cache.get((kind, number))
-                if obj is None:
-                    continue
-                summary = self.llm.initial_object_summary(obj)
+        # The first day's update can bootstrap from the same snapshot in one call.
+        pending = {
+            (row["object_kind"], row["object_number"])
+            for row in self.conn.execute(
+                "SELECT DISTINCT object_kind, object_number FROM events WHERE repo=? AND processed=0",
+                (state["repo"],),
+            )
+        }
+        for kind, number in sorted(self.newly_seen - pending):
+            obj = self.object_cache[(kind, number)]
+            summary = self.llm.initial_object_summary(obj)
+            with transaction(self.conn):
                 self._save_summary(obj["repo"], kind, number, summary, last_event_id=None)
         return {}
 
     def process_events(self, state: DigestState) -> DigestState:
-        rows = self.conn.execute(
-            "SELECT * FROM events WHERE processed = 0 ORDER BY created_at, id"
-        ).fetchall()
+        # Keep retries from older windows in UTC order, even during a multi-day crawl.
+        repo = state["repo"]
+        groups: dict[tuple[str, int, str], list[dict]] = {}
+        for row in self.conn.execute(
+            "SELECT *, date(created_at) AS utc_day FROM events WHERE repo=? AND processed=0 "
+            "ORDER BY julianday(created_at), id", (repo,),
+        ):
+            key = (row["object_kind"], row["object_number"], row["utc_day"])
+            groups.setdefault(key, []).append(dict(row))
+
+        received = sum(map(len, groups.values()))
         if self.metrics is not None:
-            self.metrics.inc_tasks_received(len(rows))
-        # Each event is processed in its own transaction so a single failure (e.g.
-        # an LLM error) cannot roll back the whole batch or wedge the queue. A
-        # failed event is left unprocessed to retry next run, while the rest make
-        # progress; the run still succeeds so the cursor advances.
+            self.metrics.inc_tasks_received(received)
         processed = 0
-        failed = 0
-        for ev in rows:
-            ev = dict(ev)
-            kind, number = ev["object_kind"], ev["object_number"]
+        blocked: set[tuple[str, int]] = set()
+        for (kind, number, day), events in groups.items():
+            # Never fold a later day into a summary missing an earlier batch.
+            if (kind, number) in blocked:
+                continue
             try:
-                obj = self._object_snapshot(ev["repo"], kind, number)
-                # Enrich with the full object fetched this run so the update can
-                # reflect the changed files/commits (e.g. when an existing PR is
-                # merged, where the merge event itself carries no file data).
-                cached = self.object_cache.get((kind, number))
-                if cached:
-                    obj = {
-                        **obj,
-                        "files": cached.get("files", []),
-                        "commits": cached.get("commits", []),
-                    }
-                ms = self._merge_status_for(kind, number)
-                if ms is not None:
-                    obj = {**obj, "merge_status": ms}
-                prev = self._load_summary(ev["repo"], kind, number)
-                updated = self.llm.update_object_summary(prev or "", ev, obj)
+                obj = self.object_cache.get((kind, number))
+                if obj is None:
+                    # An older pending object may be absent from today's candidates.
+                    row = self._object_snapshot(repo, kind, number)
+                    obj = json.loads(row["snapshot_json"]) if row.get("snapshot_json") else row
+                obj = {**obj, "merge_status": review_mod.merge_status(obj)}
+                prev = self._load_summary(repo, kind, number)
+                updated = self.llm.update_object_summary(prev or "", events, obj)
+                if not updated.strip():
+                    raise ValueError("Empty rolling summary")
                 with transaction(self.conn):
-                    self._save_summary(ev["repo"], kind, number, updated, last_event_id=ev["id"])
-                    self.conn.execute("UPDATE events SET processed = 1 WHERE id = ?", (ev["id"],))
-                processed += 1
+                    self._save_summary(repo, kind, number, updated, last_event_id=events[-1]["id"])
+                    self.conn.executemany(
+                        "UPDATE events SET processed=1 WHERE id=?", [(e["id"],) for e in events]
+                    )
+                processed += len(events)
                 if self.metrics is not None:
-                    self.metrics.inc_tasks_processed()
-            except Exception as exc:  # noqa: BLE001 - isolate per-event failures
-                failed += 1
+                    self.metrics.inc_tasks_processed(len(events))
+            except Exception as exc:  # noqa: BLE001 - retry this object independently
+                blocked.add((kind, number))
                 if self.metrics is not None:
                     self.metrics.record_exception("processing", exc)
                 log.warning(
-                    "process_events: skipping event %s (%s #%s %s): %s",
-                    ev["id"], kind, number, ev["event_type"], exc,
+                    "process_events: deferring %s #%s from %s (%d events): %s",
+                    kind, number, day, len(events), exc,
                 )
-        log.info("Processed %d event(s); %d failed/skipped", processed, failed)
+        log.info("Processed %d event(s); %d failed/skipped", processed, received - processed)
         return {}
 
     def build_daily_view_model(self, state: DigestState) -> DigestState:

@@ -38,10 +38,10 @@ def test_non_head_payload_passthrough():
 class _BoomOnHeadSummarizer(FakeSummarizer):
     """Raises only when folding a pr_head_updated event (simulates a poison event)."""
 
-    def update_object_summary(self, prev, event, obj):
-        if event.get("event_type") == "pr_head_updated":
+    def update_object_summary(self, prev, events, obj):
+        if any(e["event_type"] == "pr_head_updated" for e in events):
             raise RuntimeError("context_length_exceeded (simulated)")
-        return super().update_object_summary(prev, event, obj)
+        return super().update_object_summary(prev, events, obj)
 
 
 def _unprocessed(config):

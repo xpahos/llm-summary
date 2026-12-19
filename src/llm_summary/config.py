@@ -29,7 +29,7 @@ class GithubConfig(BaseModel):
 class LLMConfig(BaseModel):
     provider: str = "openai"
     api_key: str = ""
-    model: str = "gpt-4o"
+    model: str = "gpt-6.1-terra"
     base_url: str | None = None
     temperature: float = 0.2
 

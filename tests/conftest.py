@@ -160,8 +160,9 @@ class FakeSummarizer:
     def summarize_head_diff(self, old_sha, new_sha, compare):
         return f"Author updated the PR from {old_sha} to {new_sha}."
 
-    def update_object_summary(self, prev, event, obj):
-        return f"{prev} [{event['event_type']}]".strip()
+    def update_object_summary(self, prev, events, obj):
+        base = prev or self.initial_object_summary(obj)
+        return " ".join([base, *(f"[{e['event_type']}]" for e in events)])
 
     def daily_view_model(self, payload):
         items = []
@@ -204,7 +205,7 @@ def conn():
 def config(tmp_path):
     return Config(
         github=GithubConfig(token="x", repo=REPO),
-        llm=LLMConfig(provider="openai", api_key="x", model="gpt-4o"),
+        llm=LLMConfig(api_key="x"),
         storage=StorageConfig(
             db_path=str(tmp_path / "db.sqlite"),
             site_dir=str(tmp_path / "site"),
